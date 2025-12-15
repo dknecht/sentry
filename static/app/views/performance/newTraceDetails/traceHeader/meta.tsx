@@ -3,7 +3,6 @@ import styled from '@emotion/styled';
 import {SectionHeading} from 'sentry/components/charts/styles';
 import TimeSince from 'sentry/components/timeSince';
 import {t} from 'sentry/locale';
-import {space} from 'sentry/styles/space';
 import type {Organization} from 'sentry/types/organization';
 import getDuration from 'sentry/utils/duration/getDuration';
 import type {OurLogsResponseItem} from 'sentry/views/explore/logs/types';
@@ -19,16 +18,16 @@ import {TraceTree} from 'sentry/views/performance/newTraceDetails/traceModels/tr
 import {useTraceQueryParams} from 'sentry/views/performance/newTraceDetails/useTraceQueryParams';
 
 type MetaDataProps = {
-  bodyText: React.ReactNode;
+  children: React.ReactNode;
   headingText: string;
   rightAlignBody?: boolean;
 };
 
-function MetaSection({headingText, bodyText, rightAlignBody}: MetaDataProps) {
+function MetaSection({headingText, rightAlignBody, children}: MetaDataProps) {
   return (
     <HeaderInfo>
       <StyledSectionHeading>{headingText}</StyledSectionHeading>
-      <SectionBody alignment={rightAlignBody}>{bodyText}</SectionBody>
+      <SectionBody alignment={rightAlignBody}>{children}</SectionBody>
     </HeaderInfo>
   );
 }
@@ -45,7 +44,7 @@ const StyledSectionHeading = styled(SectionHeading)`
 const SectionBody = styled('div')<{alignment?: boolean}>`
   font-size: ${p => p.theme.fontSize.xl};
   text-align: ${p => (p.alignment ? 'right' : 'left')};
-  padding: ${space(0.5)} 0;
+  padding: ${p => p.theme.space.xs} 0;
   max-height: 32px;
 `;
 
@@ -92,50 +91,36 @@ export function Meta(props: MetaProps) {
 
   return (
     <MetaWrapper>
-      <MetaSection
-        headingText={t('Issues')}
-        bodyText={
-          uniqueIssuesCount && traceNode ? (
-            <TraceDrawerComponents.IssuesLink node={traceNode}>
-              {uniqueIssuesCount}
-            </TraceDrawerComponents.IssuesLink>
-          ) : (
-            uniqueIssuesCount
-          )
-        }
-      />
-      {hasSpans ? <MetaSection headingText={t('Spans')} bodyText={spansCount} /> : null}
+      <MetaSection headingText={t('Issues')}>
+        {uniqueIssuesCount && traceNode ? (
+          <TraceDrawerComponents.IssuesLink node={traceNode}>
+            {uniqueIssuesCount}
+          </TraceDrawerComponents.IssuesLink>
+        ) : (
+          uniqueIssuesCount
+        )}
+      </MetaSection>
+      {hasSpans ? <MetaSection headingText={t('Spans')}>{spansCount}</MetaSection> : null}
       {ageStartTimestamp ? (
-        <MetaSection
-          headingText={t('Age')}
-          bodyText={
-            <TimeSince
-              unitStyle="extraShort"
-              date={new Date(ageStartTimestamp)}
-              tooltipShowSeconds
-              suffix=""
-            />
-          }
-        />
+        <MetaSection headingText={t('Age')}>
+          <TimeSince
+            unitStyle="extraShort"
+            date={new Date(ageStartTimestamp)}
+            tooltipShowSeconds
+            suffix=""
+          />
+        </MetaSection>
       ) : null}
       {hasSpans ? (
-        <MetaSection
-          headingText={t('Root Duration')}
-          rightAlignBody
-          bodyText={getRootDuration(
-            props.representativeEvent.event as TraceTree.TraceEvent
-          )}
-        />
+        <MetaSection headingText={t('Root Duration')} rightAlignBody>
+          {getRootDuration(props.representativeEvent.event as TraceTree.TraceEvent)}
+        </MetaSection>
       ) : hasLogs ? (
-        <MetaSection
-          rightAlignBody
-          headingText={t('Logs')}
-          bodyText={
-            props.meta && 'logs' in props.meta
-              ? props.meta.logs
-              : (props.logs?.length ?? 0)
-          }
-        />
+        <MetaSection rightAlignBody headingText={t('Logs')}>
+          {props.meta && 'logs' in props.meta
+            ? props.meta.logs
+            : (props.logs?.length ?? 0)}
+        </MetaSection>
       ) : null}
     </MetaWrapper>
   );
@@ -144,7 +129,7 @@ export function Meta(props: MetaProps) {
 const MetaWrapper = styled('div')`
   display: flex;
   align-items: center;
-  gap: ${space(2)};
+  gap: ${p => p.theme.space.xl};
 
   ${HeaderInfo} {
     min-height: 0;
