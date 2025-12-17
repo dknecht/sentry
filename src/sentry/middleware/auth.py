@@ -11,6 +11,7 @@ from rest_framework.exceptions import AuthenticationFailed
 
 from sentry.api.authentication import (
     ApiKeyAuthentication,
+    CloudflareAccessAuthentication,
     OrgAuthTokenAuthentication,
     UserAuthTokenAuthentication,
 )
@@ -49,6 +50,22 @@ def get_user(request):
 
 class SessionAuthenticationMiddleware(MiddlewareMixin):
     def process_request(self, request: HttpRequest) -> None:
+        # Try Cloudflare Access authentication first (uses cf-access-token header)
+        cf_authenticator = CloudflareAccessAuthentication()
+        try:
+            result = cf_authenticator.authenticate(request)
+            if result:
+                request.user, request.auth = result
+                return
+            # result is None means CF Access is disabled or no token present,
+            # continue to other auth methods
+        except AuthenticationFailed:
+            # If CF Access token is present but invalid, do NOT fall through
+            # to other auth methods - this prevents bypass attacks.
+            # Set anonymous user and return early.
+            request.user = AnonymousUser()
+            return
+
         auth = get_authorization_header(request).split()
 
         if auth:

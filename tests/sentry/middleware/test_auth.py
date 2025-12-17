@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 from django.test import RequestFactory
 
-from sentry.middleware.auth import AuthenticationMiddleware
+from sentry.middleware.auth import AuthenticationMiddleware, SessionAuthenticationMiddleware
 from sentry.models.apikey import ApiKey
 from sentry.models.apitoken import ApiToken
 from sentry.models.userip import UserIP
@@ -168,3 +168,54 @@ class AuthenticationMiddlewareTestCase(TestCase):
         assert userip.ip_address == "8.8.8.8"
         assert userip.country_code == "US"
         assert userip.region_code == "CA"
+
+    @patch("sentry.options.get")
+    def test_process_request_invalid_cf_access_token_no_fallback(self, mock_options):
+        """
+        When a CF Access token is present but invalid, the middleware should
+        NOT fall through to other authentication methods. This prevents bypass attacks.
+        """
+        mock_options.side_effect = lambda key: {
+            "auth.cloudflare-access.enabled": True,
+            "auth.cloudflare-access.team-domain": "test.cloudflareaccess.com",
+            "auth.cloudflare-access.audience": "test-aud",
+        }.get(key)
+
+        # Create a request with valid session auth AND invalid CF Access token
+        request = self.request
+        with assume_test_silo_mode(SiloMode.MONOLITH):
+            assert login(request, self.user)
+
+        # Add an invalid CF Access token
+        request.META["HTTP_CF_ACCESS_TOKEN"] = "invalid.jwt.token"
+
+        # Process the request
+        middleware = SessionAuthenticationMiddleware(lambda r: None)
+        middleware.process_request(request)
+
+        # Should be anonymous (CF Access failed, no fallback to session)
+        assert request.user.is_anonymous
+
+    @patch("sentry.options.get")
+    def test_process_request_cf_access_disabled_allows_session(self, mock_options):
+        """
+        When CF Access is disabled, even if a CF Access token header is present,
+        session authentication should still work.
+        """
+        mock_options.side_effect = lambda key: {
+            "auth.cloudflare-access.enabled": False,
+        }.get(key)
+
+        request = self.request
+        with assume_test_silo_mode(SiloMode.MONOLITH):
+            assert login(request, self.user)
+
+        # Add a CF Access token (but feature is disabled)
+        request.META["HTTP_CF_ACCESS_TOKEN"] = "some.jwt.token"
+
+        middleware = SessionAuthenticationMiddleware(lambda r: None)
+        middleware.process_request(request)
+
+        # Should use session auth since CF Access is disabled
+        assert request.user.is_authenticated
+        self.assert_user_equals(request)

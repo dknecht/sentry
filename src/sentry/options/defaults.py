@@ -264,6 +264,28 @@ register(
     flags=FLAG_ALLOW_EMPTY | FLAG_PRIORITIZE_DISK | FLAG_REQUIRED,
 )
 
+# Cloudflare Access Authentication
+# Enable API authentication via Cloudflare Access JWT tokens
+register(
+    "auth.cloudflare-access.enabled",
+    default=False,
+    type=Bool,
+    flags=FLAG_ALLOW_EMPTY | FLAG_PRIORITIZE_DISK | FLAG_AUTOMATOR_MODIFIABLE,
+)
+# Cloudflare Access team domain (e.g., "myteam.cloudflareaccess.com")
+register(
+    "auth.cloudflare-access.team-domain",
+    default="",
+    type=String,
+    flags=FLAG_ALLOW_EMPTY | FLAG_PRIORITIZE_DISK | FLAG_AUTOMATOR_MODIFIABLE,
+)
+# Cloudflare Access Application Audience tag for JWT validation
+register(
+    "auth.cloudflare-access.audience",
+    default="",
+    type=String,
+    flags=FLAG_ALLOW_EMPTY | FLAG_PRIORITIZE_DISK | FLAG_AUTOMATOR_MODIFIABLE,
+)
 
 register(
     "api.rate-limit.org-create",

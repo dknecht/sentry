@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import logging
 from typing import Any, Callable, ClassVar, Iterable, List, Optional, Tuple
 
+import jwt as pyjwt
+import requests
 from django.conf import settings
+from django.core.cache import cache
 from django.contrib.auth.models import AnonymousUser
 from django.utils.crypto import constant_time_compare
 from django.utils.encoding import force_str
@@ -36,6 +40,8 @@ from sentry.silo import SiloLimit, SiloMode
 from sentry.utils.linksign import process_signature
 from sentry.utils.sdk import configure_scope
 from sentry.utils.security.orgauthtoken_token import SENTRY_ORG_AUTH_TOKEN_PREFIX, hash_token
+
+logger = logging.getLogger(__name__)
 
 
 class AuthenticationSiloLimit(SiloLimit):
@@ -450,3 +456,202 @@ class RpcSignatureAuthentication(StandardAuthentication):
             scope.set_tag("rpc_auth", True)
 
         return (AnonymousUser(), token)
+
+
+# Header names used by Cloudflare Access
+CF_ACCESS_TOKEN_HEADER = "HTTP_CF_ACCESS_TOKEN"
+CF_ACCESS_JWT_ASSERTION_HEADER = "HTTP_CF_ACCESS_JWT_ASSERTION"
+CF_ACCESS_JWKS_CACHE_KEY = "cloudflare_access_jwks"
+CF_ACCESS_JWKS_CACHE_TTL = 3600  # Cache JWKS for 1 hour
+
+
+@AuthenticationSiloLimit(SiloMode.CONTROL, SiloMode.REGION)
+class CloudflareAccessAuthentication(QuietBasicAuthentication):
+    """
+    Authentication for Cloudflare Access JWT tokens.
+
+    This allows users behind Cloudflare Access to authenticate to the Sentry API
+    using the JWT token provided by cloudflared, without needing to create
+    a separate Sentry API token.
+
+    Usage:
+        curl -H "cf-access-token: $(cloudflared access login --no-verbose --app='https://your-sentry.com/')" \
+             https://your-sentry.com/api/0/...
+
+    Configuration (in sentry.conf.py or via options):
+        - auth.cloudflare-access.enabled: Enable/disable this authentication method
+        - auth.cloudflare-access.team-domain: Your CF Access team domain (e.g., "myteam.cloudflareaccess.com")
+        - auth.cloudflare-access.audience: The Application Audience (AUD) tag from CF Access
+    """
+
+    def authenticate(self, request: Request) -> tuple[Any, Any] | None:
+        # Check if Cloudflare Access authentication is enabled
+        if not options.get("auth.cloudflare-access.enabled"):
+            return None
+
+        # Get the CF Access token from request headers
+        # cloudflared sends the token in either cf-access-token or Cf-Access-Jwt-Assertion header
+        token = request.META.get(CF_ACCESS_TOKEN_HEADER) or request.META.get(
+            CF_ACCESS_JWT_ASSERTION_HEADER
+        )
+
+        if not token:
+            return None
+
+        return self._authenticate_token(request, token)
+
+    def _authenticate_token(self, request: Request, token: str) -> tuple[Any, Any]:
+        team_domain = options.get("auth.cloudflare-access.team-domain")
+        audience = options.get("auth.cloudflare-access.audience")
+
+        if not team_domain or not audience:
+            logger.warning(
+                "Cloudflare Access authentication enabled but team-domain or audience not configured"
+            )
+            raise AuthenticationFailed(
+                "Cloudflare Access authentication not properly configured"
+            )
+
+        # Validate the JWT token
+        try:
+            claims = self._validate_cf_access_token(token, team_domain, audience)
+        except Exception as e:
+            logger.warning("Cloudflare Access token validation failed: %s", str(e))
+            raise AuthenticationFailed("Invalid Cloudflare Access token")
+
+        # Extract email from claims
+        email = claims.get("email")
+        if not email:
+            raise AuthenticationFailed("Cloudflare Access token missing email claim")
+
+        # Look up the user by email
+        users = user_service.get_many_by_email(
+            emails=[email],
+            is_active=True,
+            is_verified=True,
+        )
+
+        if not users:
+            logger.warning("Cloudflare Access auth: no Sentry user found for email %s", email)
+            raise AuthenticationFailed(
+                "No active Sentry user found for the authenticated email"
+            )
+
+        # If multiple users match, use the first one (this shouldn't normally happen)
+        user = users[0]
+
+        with configure_scope() as scope:
+            scope.set_tag("auth_type", "cloudflare_access")
+            scope.set_tag("cf_access_identity", claims.get("sub", "unknown"))
+
+        # Return user with no token (similar to session auth)
+        return self.transform_auth(user, None)
+
+    def _validate_cf_access_token(
+        self, token: str, team_domain: str, audience: str
+    ) -> dict:
+        """
+        Validate a Cloudflare Access JWT token.
+
+        Args:
+            token: The JWT token from the cf-access-token header
+            team_domain: The Cloudflare Access team domain
+            audience: The expected audience (Application AUD tag)
+
+        Returns:
+            The validated JWT claims
+
+        Raises:
+            Exception if validation fails
+        """
+        # Peek at the token header to get the key ID first (before fetching JWKS)
+        # This avoids unnecessary HTTP requests for malformed tokens
+        try:
+            unverified_header = pyjwt.get_unverified_header(token)
+        except pyjwt.exceptions.DecodeError as e:
+            raise ValueError(f"Invalid JWT format: {e}")
+
+        kid = unverified_header.get("kid")
+        if not kid:
+            raise ValueError("JWT missing key ID (kid) in header")
+
+        # Get the public keys from Cloudflare Access
+        public_keys = self._get_cf_access_public_keys(team_domain)
+
+        # Find the matching public key
+        public_key = None
+        for key in public_keys.get("keys", []):
+            if key.get("kid") == kid:
+                try:
+                    public_key = pyjwt.algorithms.RSAAlgorithm.from_jwk(key)
+                except (ValueError, KeyError) as e:
+                    logger.warning("Failed to parse JWKS key %s: %s", kid, e)
+                    continue
+                break
+
+        if not public_key:
+            # Clear the cache and try again in case keys were rotated
+            cache.delete(f"{CF_ACCESS_JWKS_CACHE_KEY}:{team_domain}")
+            public_keys = self._get_cf_access_public_keys(team_domain)
+            for key in public_keys.get("keys", []):
+                if key.get("kid") == kid:
+                    try:
+                        public_key = pyjwt.algorithms.RSAAlgorithm.from_jwk(key)
+                    except (ValueError, KeyError) as e:
+                        logger.warning("Failed to parse JWKS key %s: %s", kid, e)
+                        continue
+                    break
+
+        if not public_key:
+            raise ValueError(f"No matching public key found for kid: {kid}")
+
+        # Verify and decode the token
+        claims = pyjwt.decode(
+            token,
+            public_key,
+            algorithms=["RS256"],
+            audience=audience,
+            options={"verify_exp": True, "verify_aud": True},
+        )
+
+        return claims
+
+    def _get_cf_access_public_keys(self, team_domain: str) -> dict:
+        """
+        Fetch Cloudflare Access public keys (JWKS) with caching.
+
+        Args:
+            team_domain: The Cloudflare Access team domain
+
+        Returns:
+            The JWKS response containing public keys
+        """
+        cache_key = f"{CF_ACCESS_JWKS_CACHE_KEY}:{team_domain}"
+
+        # Try to get from cache first
+        cached_keys = cache.get(cache_key)
+        if cached_keys:
+            return cached_keys
+
+        # Construct the JWKS URL
+        # Cloudflare Access JWKS endpoint format:
+        # https://<team-domain>/cdn-cgi/access/certs
+        if not team_domain.startswith("http"):
+            certs_url = f"https://{team_domain}/cdn-cgi/access/certs"
+        else:
+            certs_url = f"{team_domain.rstrip('/')}/cdn-cgi/access/certs"
+
+        try:
+            response = requests.get(certs_url, timeout=10)
+            response.raise_for_status()
+            keys = response.json()
+        except requests.RequestException as e:
+            raise ValueError(f"Failed to fetch Cloudflare Access public keys: {e}")
+        except ValueError as e:
+            # JSON decode error
+            raise ValueError(f"Invalid JWKS response from Cloudflare Access: {e}")
+
+        # Cache the keys
+        cache.set(cache_key, keys, CF_ACCESS_JWKS_CACHE_TTL)
+
+        return keys
